@@ -2,6 +2,12 @@
  * Copyright (C) 2021-2022 Parallel Realities. All rights reserved.
  */
 
+#ifdef NXDK
+#include <SDL_image.h>
+#else
+#include <SDL2/SDL_image.h>
+#endif
+
 #include "../common.h"
 
 #include "../game/dungeon.h"
@@ -16,8 +22,7 @@ static void logic(void);
 static void draw(void);
 static void drawLogo(void);
 
-static AtlasImage *logo1;
-static AtlasImage *logo2;
+static SDL_Texture *titleTexture;
 static double	   logoAlpha;
 static int		   gotoDungeon;
 static double	   gotoDungeonTimer;
@@ -25,8 +30,16 @@ static double	   tickVal;
 
 void initTitle(void)
 {
-	logo1 = getAtlasImage("gfx/misc/logo1.png", 1);
-	logo2 = getAtlasImage("gfx/misc/logo2.png", 1);
+	if (titleTexture == NULL)
+	{
+		titleTexture = IMG_LoadTexture(app.renderer, DATA_PATH("gfx", "title.png"));
+
+		if (titleTexture == NULL)
+		{
+			SDL_LogMessage(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_CRITICAL, "No title image: %s", IMG_GetError());
+			exit(1);
+		}
+	}
 
 	logoAlpha = 0;
 
@@ -86,15 +99,14 @@ static void draw(void)
 
 static void drawLogo(void)
 {
-	int x, y;
+	SDL_Rect dest;
 
-	x = (SCREEN_WIDTH - (logo1->rect.w + logo2->rect.w)) / 2;
-	y = 150;
+	SDL_QueryTexture(titleTexture, NULL, NULL, &dest.w, &dest.h);
 
-	SDL_SetTextureAlphaMod(logo1->texture, logoAlpha);
+	dest.x = (SCREEN_WIDTH - dest.w) / 2;
+	dest.y = 150;
 
-	blitAtlasImage(logo1, x, y, 0, SDL_FLIP_NONE);
-	blitAtlasImage(logo2, x + logo1->rect.w, y, 0, SDL_FLIP_NONE);
+	SDL_SetTextureAlphaMod(titleTexture, logoAlpha);
 
-	SDL_SetTextureAlphaMod(logo1->texture, 255);
+	SDL_RenderCopy(app.renderer, titleTexture, NULL, &dest);
 }

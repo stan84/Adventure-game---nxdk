@@ -12,12 +12,19 @@
 
 #ifdef NXDK
 /* nxdk nie ma SDL_mixer: maly mikser na SDL Audio + stb_vorbis */
+#include <hal/audio.h>
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
 
 #define MIX_RATE     48000
 #define NUM_CHANNELS 2
 #define CHUNK_FRAMES 1024
+
+/* bezposrednio AC97: watek sam sprawdza, ktory bufor gra */
+#define HW_BUFFERS     32
+#define QUEUED_BUFFERS 4
+#define BUFFER_BYTES   4096
+#define AC97_CIV       (*(volatile unsigned char *)0xfec00114)
 
 typedef struct
 {
@@ -33,7 +40,10 @@ typedef struct
 
 static Sound             sounds[SND_MAX];
 static Channel           channels[NUM_CHANNELS];
-static SDL_AudioDeviceID device;
+static int               ready;
+static SDL_mutex        *mutex;
+static unsigned char    *hwBuffers[HW_BUFFERS];
+static volatile int      submitted;
 static stb_vorbis       *music;
 static SDL_AudioStream  *musicStream;
 static unsigned char    *musicData;
@@ -114,6 +124,65 @@ static void audioCallback(void *userdata, Uint8 *out, int len)
 	}
 }
 
+/* nie uzywamy SDL Audio: jego sterownik czeka na przerwanie,
+   ktore w xemu nie dociera */
+static int audioThread(void *data)
+{
+	static Uint8 mix[BUFFER_BYTES];
+	int          next = 0;
+	int          started = 0;
+
+	SDL_SetThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+
+	for (;;)
+	{
+		while (((next - AC97_CIV) & (HW_BUFFERS - 1)) < QUEUED_BUFFERS)
+		{
+			SDL_LockMutex(mutex);
+			audioCallback(NULL, mix, BUFFER_BYTES);
+			SDL_UnlockMutex(mutex);
+
+			memcpy(hwBuffers[next], mix, BUFFER_BYTES);
+			XAudioProvideSamples(hwBuffers[next], BUFFER_BYTES, FALSE);
+
+			next = (next + 1) & (HW_BUFFERS - 1);
+			submitted++;
+		}
+
+		/* tylko raz: w xemu kazdy kolejny start przeskakuje bufor */
+		if (!started)
+		{
+			XAudioPlay();
+			started = 1;
+		}
+
+		Sleep(5);
+	}
+
+	return 0;
+}
+
+static int openAudio(void)
+{
+	int i;
+
+	for (i = 0; i < HW_BUFFERS; i++)
+	{
+		hwBuffers[i] = MmAllocateContiguousMemoryEx(BUFFER_BYTES, 0, 0xFFFFFFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+
+		if (hwBuffers[i] == NULL)
+		{
+			return 0;
+		}
+	}
+
+	mutex = SDL_CreateMutex();
+
+	XAudioInit(16, 2, NULL, NULL);
+
+	return mutex != NULL;
+}
+
 /* dekoduje caly efekt i przelicza go na format wyjscia */
 static void loadSound(int id, const char *filename)
 {
@@ -152,20 +221,13 @@ static void loadSound(int id, const char *filename)
 
 void initSound(void)
 {
-	SDL_AudioSpec want;
-
-	SDL_zero(want);
-	want.freq = MIX_RATE;
-	want.format = AUDIO_S16SYS;
-	want.channels = 2;
-	want.samples = 2048;
-	want.callback = audioCallback;
-
-	if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0 || (device = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0)) == 0)
+	if (!openAudio())
 	{
-		SDL_Log("Brak dzwieku: %s", SDL_GetError());
+		SDL_Log("Brak dzwieku");
 		return;
 	}
+
+	ready = 1;
 
 	loadSound(SND_WALK, DATA_PATH("sound", "166506__footstep.ogg"));
 	loadSound(SND_DOOR, DATA_PATH("sound", "117415__joedeshon__wooden-door-close.ogg"));
@@ -176,7 +238,10 @@ void initSound(void)
 	loadSound(SND_CHAT, DATA_PATH("sound", "273833__alienxxx__micro-clicks-001.ogg"));
 	loadSound(SND_BAT, DATA_PATH("sound", "468442__breviceps__video-game-squeak.ogg"));
 
-	SDL_PauseAudioDevice(device, 0);
+	if (SDL_CreateThread(audioThread, "mixer", NULL) == NULL)
+	{
+		SDL_Log("Brak watku dzwieku: %s", SDL_GetError());
+	}
 }
 
 /* plik trzymany w RAM, zeby callback nie czytal z dysku */
@@ -188,7 +253,7 @@ void loadMusic(char *filename)
 	long             length;
 	int              error;
 
-	if (device == 0 || music != NULL)
+	if (!ready || music != NULL)
 	{
 		return;
 	}
@@ -229,21 +294,21 @@ void playMusic(int loop)
 {
 	if (musicStream != NULL)
 	{
-		SDL_LockAudioDevice(device);
+		SDL_LockMutex(mutex);
 		musicLoop = loop;
 		musicPlaying = 1;
-		SDL_UnlockAudioDevice(device);
+		SDL_UnlockMutex(mutex);
 	}
 }
 
 void playSound(int id, int channel)
 {
-	if (device != 0 && sounds[id].data != NULL && channel >= 0 && channel < NUM_CHANNELS)
+	if (ready && sounds[id].data != NULL && channel >= 0 && channel < NUM_CHANNELS)
 	{
-		SDL_LockAudioDevice(device);
+		SDL_LockMutex(mutex);
 		channels[channel].sound = &sounds[id];
 		channels[channel].pos = 0;
-		SDL_UnlockAudioDevice(device);
+		SDL_UnlockMutex(mutex);
 	}
 }
 #else
